@@ -28,12 +28,24 @@ readonly ALLOW_JSON='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permis
 
 debug() { if $DEBUG; then printf '[approve-compound] %s\n' "$*" >&2; fi; }
 approve() { printf '%s\n' "$ALLOW_JSON"; exit 0; }
+# Block the tool. systemMessage shows to the user; permissionDecisionReason
+# is fed to Claude as context for why the call was blocked.
 deny() {
   jq -n --arg msg "$1" '{
-    hookSpecificOutput: {hookEventName:"PreToolUse", permissionDecision:"deny"},
+    hookSpecificOutput: {
+      hookEventName:"PreToolUse",
+      permissionDecision:"deny",
+      permissionDecisionReason: $msg
+    },
     systemMessage: $msg
-  }' >&2
-  exit 2
+  }'
+  exit 0
+}
+# No decision — let Claude Code's native permission prompt happen, but
+# show the user why this hook didn't auto-approve.
+fall_through() {
+  jq -n --arg msg "$1" '{systemMessage: $msg}'
+  exit 0
 }
 
 # ---------------------------------------------------------------------------
@@ -220,12 +232,20 @@ parse_compound() {
 # Permission matching
 # ---------------------------------------------------------------------------
 
-# Strip leading env var assignments (VAR=val cmd ...) and populate
-# the caller's candidates array via nameref.
+# Strip leading env var assignments (VAR=val cmd ...) and an optional
+# leading `env` command (env VAR=val cmd ...) and populate the caller's
+# candidates array via nameref. The full command is always included as a
+# candidate too, so rules like `Bash(env *)` still match.
 strip_env_vars() {
   local full_command="$1"
   local -n out_ref=$2
   local stripped="$full_command"
+
+  # Drop a leading `env ` if the next token looks like an assignment.
+  # (Skips `env` with flags like -i/-u/--, which we don't try to parse.)
+  if [[ "$stripped" =~ ^env[[:space:]]+([A-Za-z_][A-Za-z0-9_]*=.*) ]]; then
+    stripped="${BASH_REMATCH[1]}"
+  fi
 
   while [[ "$stripped" =~ ^[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+(.*) ]]; do
     stripped="${BASH_REMATCH[1]}"
@@ -236,6 +256,11 @@ strip_env_vars() {
 }
 
 # Check if a command matches any prefix in the given list.
+# Prefixes are matched as glob patterns: `*` in the prefix matches any run of
+# characters in the command. Trailing `*` is stripped at load time, so a rule
+# like `Bash(git show *)` becomes prefix `git show` (matches `git show` and
+# `git show <anything>`); a rule like `Bash(git -C * show *)` becomes
+# `git -C * show` (the internal `*` matches any path).
 matches_prefix_list() {
   local full_command="$1"
   local -n list_ref=$2
@@ -248,7 +273,9 @@ matches_prefix_list() {
 
   for cmd in "${candidates[@]}"; do
     for prefix in "${list_ref[@]}"; do
-      if [[ "$cmd" == "$prefix" ]] || [[ "$cmd" == "$prefix "* ]] || [[ "$cmd" == "$prefix/"* ]]; then
+      # Unquoted $prefix on the RHS so `*` (and `?`, `[`) act as glob wildcards.
+      # shellcheck disable=SC2053
+      if [[ "$cmd" == $prefix ]] || [[ "$cmd" == $prefix\ * ]] || [[ "$cmd" == $prefix/* ]]; then
         debug "MATCH ($label): '$cmd' -> '$prefix'"
         return 0
       fi
@@ -268,13 +295,18 @@ is_allowed() {
 }
 
 # Check all commands in the given array. Returns 0 only if every one is allowed.
+# If $2 is given, it's a nameref that will be set to the first non-allowed command.
 all_allowed() {
   local -n cmds_ref=$1
 
   for cmd in "${cmds_ref[@]}"; do
     [[ -z "$cmd" ]] && continue
     if ! is_allowed "$cmd"; then
-      debug "Not all commands approved"
+      debug "Not all commands approved: $cmd"
+      if [[ -n "${2:-}" ]]; then
+        local -n offender_ref=$2
+        offender_ref="$cmd"
+      fi
       return 1
     fi
   done
@@ -282,6 +314,7 @@ all_allowed() {
 }
 
 # Check if any command in the given array matches the deny list.
+# If $2 is given, it's a nameref that will be set to the offending command.
 any_denied() {
   local -n cmds_ref=$1
   [[ ${#denied_prefixes[@]} -eq 0 ]] && return 1
@@ -290,6 +323,10 @@ any_denied() {
     [[ -z "$cmd" ]] && continue
     if matches_prefix_list "$cmd" denied_prefixes "deny"; then
       debug "Denied segment found: $cmd"
+      if [[ -n "${2:-}" ]]; then
+        local -n offender_ref=$2
+        offender_ref="$cmd"
+      fi
       return 0
     fi
   done
@@ -368,7 +405,11 @@ main() {
   if ! needs_compound_parse "$command"; then
     debug "Simple command"
     is_allowed "$command" && approve
-    exit 0
+    local denied_cmd=""
+    if matches_prefix_list "$command" denied_prefixes "deny"; then
+      deny "Command denied by rule: $command"
+    fi
+    fall_through "Command not in allow list: $command"
   fi
 
   # Compound command — parse into segments and check each
@@ -378,14 +419,18 @@ main() {
 
   # Parse failure or empty result — fall through to prompt (don't auto-approve
   # unparseable commands that may contain dangerous sub-commands)
-  [[ ${#extracted_commands[@]} -eq 0 || -z "${extracted_commands[0]}" ]] && exit 0
+  [[ ${#extracted_commands[@]} -eq 0 || -z "${extracted_commands[0]}" ]] && \
+    fall_through "Could not parse compound command — falling through to prompt"
 
-  all_allowed extracted_commands && approve
+  local offender=""
+  all_allowed extracted_commands offender && approve
 
   # Not all approved: actively deny if any segment is in the deny list,
   # otherwise fall through to Claude Code's native permission prompt.
-  any_denied extracted_commands && deny "Compound command contains a denied sub-command"
-  exit 0
+  local denied_cmd=""
+  any_denied extracted_commands denied_cmd && \
+    deny "Compound command contains a denied sub-command: $denied_cmd"
+  fall_through "Compound sub-command not in allow list: $offender"
 }
 
 main "$@"

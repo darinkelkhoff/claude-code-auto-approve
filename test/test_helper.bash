@@ -89,10 +89,14 @@ assert_fallthrough() {
   }
 }
 
-# Assert hook actively denied the command (exit 2).
+# Assert hook actively denied the command (exit 0 with deny JSON on stdout).
 assert_denied() {
-  [[ "$status" -eq 2 ]] || {
-    echo "# expected DENY (exit 2), got exit $status with output: $output" >&3
+  [[ "$status" -eq 0 ]] || {
+    echo "# expected DENY (exit 0 with deny JSON), got exit $status with output: $output" >&3
+    return 1
+  }
+  [[ "$output" == *'"permissionDecision":"deny"'* ]] || {
+    echo "# expected DENY decision in stdout, got: $output" >&3
     return 1
   }
 }
